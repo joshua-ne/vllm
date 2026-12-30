@@ -16,6 +16,7 @@ from vllm.utils.collection_utils import chunk_list
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.core import pooling_kv
 from vllm.v1.core.kv_cache_config_builder import (
     KVCacheConfigBuilder,
     get_kv_cache_config_builder,
@@ -1385,6 +1386,10 @@ def plan_kv_cache(
         if global_kv_cache_groups
         else 1
     )
+    if pooling_kv.enabled(vllm_config):
+        num_blocks = pooling_kv.cap_blocks(
+            vllm_config, global_kv_cache_groups, num_blocks
+        )
     stage_configs: list[KVCacheConfig] = []
     for layers, groups in zip(stage_layers, groups_per_stage):
         assert sum(len(group.layer_names) for group in groups) == len(layers), (
@@ -1611,7 +1616,10 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
         num_blocks: int,
     ) -> KVCacheConfig:
         """See `KVCacheConfigBuilder.get_kv_cache_config_from_groups`."""
-        return get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+        plan = get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+        if pooling_kv.enabled(vllm_config):
+            return pooling_kv.place(vllm_config, plan)
+        return plan
 
 
 def finalize_extensible_kv_cache(

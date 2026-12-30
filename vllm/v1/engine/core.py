@@ -51,6 +51,7 @@ from vllm.multimodal.cache import (
     engine_receiver_cache_from_config,
 )
 from vllm.outputs import RequestError
+from vllm.pooling_params import PoolingParams
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
@@ -64,7 +65,7 @@ from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
-from vllm.v1.core import kv_cache_utils
+from vllm.v1.core import kv_cache_utils, pooling_kv
 from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
@@ -1309,6 +1310,24 @@ class EngineCore:
             )
 
         # The sender cache has already been updated, even for rejected requests.
+        # Direct EngineCoreRequest inputs can bypass InputProcessor.
+        if pooling_kv.enabled(self.vllm_config) and (
+            request.resumable
+            or request.session_id is not None
+            or request.sampling_params is not None
+            or not isinstance(request.pooling_params, PoolingParams)
+            or request.pooling_params.task != "embed"
+            or request.mm_features
+            or request.lora_request is not None
+            or request.prompt_embeds is not None
+            or request.prompt_token_ids is None
+            or len(request.prompt_token_ids) == 0
+            or len(request.prompt_token_ids)
+            > self.vllm_config.model_config.max_model_len
+        ):
+            raise VLLMValidationError(
+                "single_pass_pooling accepts only independent embedding inputs"
+            )
         if (pooling_params := request.pooling_params) is not None:
             supported_pooling_tasks = [
                 task for task in self.get_supported_tasks() if task in POOLING_TASKS

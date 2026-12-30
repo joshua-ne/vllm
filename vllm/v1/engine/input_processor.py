@@ -33,6 +33,7 @@ from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
 from vllm.utils.async_utils import make_async
 from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.utils.jsontree import json_iter_leaves
+from vllm.v1.core import pooling_kv
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.kv_hints import KvHintsEnvelope
 
@@ -419,6 +420,15 @@ class InputProcessor:
         kv_hints: KvHintsEnvelope | None = None,
     ) -> EngineCoreRequest:
         watermarking = self._validate_params(params, supported_tasks)
+        if pooling_kv.enabled(self.vllm_config) and (
+            resumable
+            or session_id is not None
+            or not isinstance(params, PoolingParams)
+            or params.task != "embed"
+        ):
+            raise VLLMValidationError(
+                "single_pass_pooling accepts only independent embedding inputs"
+            )
         self._validate_lora(lora_request)
 
         parallel_config = self.vllm_config.parallel_config
