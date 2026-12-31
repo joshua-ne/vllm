@@ -49,8 +49,12 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+)
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
+from vllm.v1.kv_offload.config import get_bool_option
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -103,6 +107,9 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         offloading_config = build_offloading_config(vllm_config, kv_cache_config)
         self._canonical_layout = offloading_config.canonical_layout
         validate_extra_config(offloading_config)
+        enable_aligned_ring_reuse = get_bool_option(
+            offloading_config.extra_config, "enable_aligned_ring_reuse", False
+        )
         spec = OffloadingSpecFactory.create_spec(offloading_config)
 
         self.connector_scheduler: OffloadingConnectorScheduler | None = None
@@ -111,20 +118,23 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_scheduler = OffloadingConnectorScheduler(
                 spec, vllm_config, kv_cache_config
             )
-            self.retained_hit_group_ids = self._retained_attention_groups()
+            self.retained_hit_group_ids = self._retained_attention_groups(
+                enable_aligned_ring_reuse
+            )
         elif role == KVConnectorRole.WORKER:
             self.connector_worker = OffloadingConnectorWorker(
                 spec, vllm_config, kv_cache_config
             )
 
-    def _retained_attention_groups(self) -> tuple[int, ...]:
+    def _retained_attention_groups(
+        self, enable_aligned_ring_reuse: bool
+    ) -> tuple[int, ...]:
         # With one full-attention group and aligned recurrent states, a
         # divergent shared prefix ends exactly at the GPU attention hit.
         config = self.scheduler.config
         groups = config.kv_group_configs
         if (
             len(groups) < 2
-            or len(groups) != len(self._kv_cache_config.kv_cache_groups)
             or config.blocks_per_chunk != 1
             or config.supports_partial_tail
             or any(g.tokens_per_block != config.tokens_per_hash for g in groups)
@@ -133,6 +143,43 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         attention = [g for g in groups if not g.requires_cow_source]
         if len(attention) != 1 or attention[0].manager_cls is not FullAttentionManager:
             return ()
+        layout = self._kv_cache_config.kv_cache_groups
+        if len(groups) != len(layout):
+            if not enable_aligned_ring_reuse or config.sync_load_budget_bytes:
+                return ()
+            # Offload positions need not be global group IDs. Only one
+            # explicitly restartable device ring may be absent.
+            covered = {g.group_idx for g in groups}
+            missing = [g for i, g in enumerate(layout) if i not in covered]
+            if len(missing) != 1 or len(covered) != len(groups):
+                return ()
+            ring = missing[0]
+            params = ring.manager_config.params
+            if (
+                ring.manager_cls is not CircularBufferManager
+                or not isinstance(params, CircularBufferManager.Params)
+                or ring.prefix_cacheable
+                or ring.host_resident
+                or not ring.enable_kv_transfer
+            ):
+                return ()
+            alignment = params.prefix_restart_alignment
+            config_alignment = self._kv_cache_config.cache_hit_alignment_tokens
+            parallel = self._vllm_config.parallel_config
+            if (
+                not alignment
+                or alignment != ring.block_size
+                or config.tokens_per_hash % alignment
+                or not config_alignment
+                or config_alignment % alignment
+                or self._vllm_config.num_speculative_tokens
+                or self._vllm_config.num_hash_lookahead_tokens
+                or self._vllm_config.scheduler_config.async_scheduling
+                or parallel.pipeline_parallel_size != 1
+                or parallel.prefill_context_parallel_size != 1
+                or parallel.max_dcp_size != 1
+            ):
+                return ()
         return (attention[0].group_idx,)
 
     def shutdown(self) -> None:

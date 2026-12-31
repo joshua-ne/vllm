@@ -41,6 +41,7 @@ _CONNECTOR_EXTRA_CONFIG_KEYS = frozenset(
         "block_size",
         "blocks_per_chunk",
         "canonical_layout",
+        "enable_aligned_ring_reuse",
         "range_aware_load",
         "sync_load_budget_bytes",
     }

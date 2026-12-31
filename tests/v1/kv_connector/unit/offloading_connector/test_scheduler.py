@@ -17,6 +17,7 @@ import pytest
 import torch
 from transformers import OPTConfig
 
+from tests.config_utils import create_test_vllm_config
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _full_attention_spec,
     _make_kv_cache_config,
@@ -57,6 +58,7 @@ from tests.v1.kv_connector.unit.utils import (
 from tests.v1.spec_decode.utils import attach_speculator_config
 from vllm import SamplingParams
 from vllm.config import (
+    CacheConfig,
     KVEventsConfig,
     KVTransferConfig,
     ParallelConfig,
@@ -131,6 +133,7 @@ from vllm.v1.core.sched.output import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     DFlashSlidingWindowManager,
+    FullAttentionManager,
     HiSparseHostManager,
     RSWAManager,
     SlidingWindowManager,
@@ -12612,6 +12615,118 @@ def test_mamba_load_requires_a_common_checkpoint(common_checkpoint):
         assert job.dst_spec.block_ids.tolist() == [group[1] for group in targets]
         assert adopted[:2] == attention[:2]
         assert attention[2] not in adopted
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "case", ["aligned", "default", "undeclared", "unaligned", "two_rings"]
+)
+def test_mamba_load_with_qsa_ring(case):
+    """Only an opted-in, restartable ring may be absent from the transfer."""
+    from vllm.models.qwen4_exp.common.qsa_indexer import (
+        QSACompressedKeyCache,
+        QSARawKeyCache,
+    )
+
+    extra = {"cpu_bytes_to_use": 1 << 20}
+    if case != "default":
+        extra["enable_aligned_ring_reuse"] = True
+    config = create_test_vllm_config(
+        cache_config=CacheConfig(block_size=16, enable_prefix_caching=True),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config=extra,
+        ),
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+    config.scheduler_config.async_scheduling = False
+    raw = QSARawKeyCache(
+        prefix="raw",
+        head_size=128,
+        compress_ratio=4,
+        dtype=torch.bfloat16,
+        aligned_restart=case != "undeclared",
+        cache_config=config.cache_config,
+        vllm_config=config,
+    )
+    compressed = QSACompressedKeyCache(
+        prefix="compressed",
+        head_size=128,
+        compress_ratio=4,
+        dtype=torch.bfloat16,
+        cache_config=config.cache_config,
+        vllm_config=config,
+    )
+    ring = raw.get_kv_cache_config(config)
+    rings = [make_kv_cache_group(["raw"], ring)]
+    if case == "two_rings":
+        rings.append(make_kv_cache_group(["other"], ring))
+    attention = KVCacheGroup.from_layers(
+        {
+            "attn": FullAttentionManager.layer_config(_full_attention_spec()),
+            "compressed": compressed.get_kv_cache_config(config),
+        }
+    )
+    caches = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            *[_mamba_group([f"state{i}"]) for i in range(4)],
+            *rings,
+            attention,
+        ],
+        prefix_cache_retention_interval=0,
+        cache_hit_alignment_tokens=2 if case == "unaligned" else 16,
+    )
+    init_none_hash(sha256)
+    engine = create_scheduler(
+        config, num_blocks=caches.num_blocks, kv_cache_config=caches
+    )
+    try:
+        cache = engine.kv_cache_manager
+        producer = create_request(num_tokens=48, common_prefix_len=48)
+        assert cache.allocate_slots(producer, 48) is not None
+        blocks = cache.get_block_ids(producer.request_id)
+        cache.free(producer)
+        cache.evict_blocks({group[-1] for group in blocks[:4]})
+
+        # Only the recurrent checkpoint is in the CPU tier.
+        assert isinstance(engine.connector, OffloadingConnector)
+        manager = engine.connector.scheduler.manager
+        assert isinstance(manager, CPUOffloadingManager)
+        ctx = ReqContext(req_id=producer.request_id)
+        keys = [make_offload_key(producer.block_hashes[2], g) for g in range(4)]
+        ends = [48] * 4
+        trigger = StoreTrigger.ON_COMPUTE
+        store = manager.prepare_store(keys, ends, ctx, trigger=trigger)
+        assert store is not None and isinstance(store.store_spec, CPULoadStoreSpec)
+        manager.complete_store(keys, ends, ctx, trigger=trigger)
+
+        req = create_request(num_tokens=49, common_prefix_len=48)
+        hits = cache.get_num_cached_tokens_per_group(req)
+        assert hits[-1] == 48 and not any(hits[:-1])
+        engine.add_request(req)
+        step = engine.schedule()
+        meta = step.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        if case != "aligned":
+            assert not meta.load_jobs
+            assert step.num_scheduled_tokens[req.request_id] > 0
+            return
+
+        [job] = meta.load_jobs.values()
+        assert isinstance(job.src_spec, CPULoadStoreSpec)
+        assert job.src_spec.block_ids.tolist() == store.store_spec.block_ids.tolist()
+        assert isinstance(job.dst_spec, GPULoadStoreSpec)
+        assert job.dst_spec.group_sizes == [1, 1, 1, 1, 0]
+        *states, ring_ids, adopted = cache.get_block_ids(req.request_id)
+        assert job.dst_spec.block_ids.tolist() == [group[2] for group in states]
+        assert len(ring_ids) == 1 and ring_ids[0] != 0
+        assert adopted[:3] == blocks[-1][:3]
+        assert req.num_computed_tokens == 48
     finally:
         engine.shutdown()
 

@@ -1790,6 +1790,13 @@ class CircularBufferManager(SingleTypeKVCacheManager):
     reads the open group's committed keys from the ring.
     """
 
+    @dataclass(frozen=True, slots=True)
+    class Params(SingleTypeKVCacheManager.Params):
+        # The owner promises that, with all prefix state restored, a fresh
+        # ring needs no older entries at multiples of this many tokens.
+        # This never permits discarding the ring between chunks of a request.
+        prefix_restart_alignment: int | None = None
+
     zeroes_new_blocks: ClassVar[bool] = False
 
     uses_slot_mapping: ClassVar[bool] = False

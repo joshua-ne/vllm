@@ -91,9 +91,26 @@ count as several.
 With one full-attention group and prefix-cached recurrent groups on the
 same block and hash boundaries, the standalone `OffloadingConnector` can
 reuse attention blocks on the GPU and load only the missing recurrent
-states. This requires `blocks_per_chunk: 1` and all groups to participate
-in offloading. If a required state is missing, the engine falls back to
-the longest prefix covered by all groups.
+states. This requires `blocks_per_chunk: 1` and, by default, all groups
+to participate in offloading. If a required state is missing, the engine
+falls back to the longest prefix covered by all groups.
+
+For NVIDIA Qwen4 QSA with a BF16 index and compression ratio 4, you can
+experiment with `"enable_aligned_ring_reuse": true` in
+`kv_connector_extra_config`. The raw-key ring needs no previous contents
+at a complete compression group boundary. The compressed keys must still
+be present in the attention prefix. The request keeps its ring across
+subsequent chunks.
+
+This exception requires one device ring whose owner declares that restart
+alignment, aligned hash and hit boundaries, and no partial-tail reuse.
+Disable asynchronous scheduling (`--no-async-scheduling`), speculative
+decoding, hash lookahead, and context and pipeline parallelism. KV loads
+must remain asynchronous. Leave `sync_load_budget_bytes` at its default
+of zero. The CPU tier treats a positive budget as zero for Mamba models.
+Unsupported layouts keep the existing lookup behavior. Reuse can avoid
+recomputation but still requires state transfers and may write attention
+pages back to CPU.
 
 With prefix caching enabled, the CPU tier can
 restore retained prompt-tail checkpoints between full-attention block
@@ -230,6 +247,7 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `hipfile_max_io_threads` | no | `32` | direct storage | Thread pool size for the `hipfile` backend's hipFile calls. |
 | `block_size` | no | GPU block size | both | Offloaded block size in tokens; must be a multiple of the GPU block size. Mutually exclusive with `blocks_per_chunk`. |
 | `blocks_per_chunk` | no | `1` | both | Offloaded chunk size in GPU blocks; must be > 0. Alternative to `block_size` for models whose KV cache groups have different block sizes. |
+| `enable_aligned_ring_reuse` | no | `false` | both | Experimental. Allow [aligned reuse with a restartable device ring](#hybrid-attention-and-recurrent-models). |
 | `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |
 | `cache_policy_module_path` | no | — | both | Python import path for a custom `CachePolicy` not in the built-in registry. Required only when `eviction_policy` is not built-in and wasn't pre-registered via `CachePolicyFactory` (advanced). |
 | `default_retention_ttl_s` | no | `300` | both | Lease TTL in seconds of a `cpu.retain` hint without `ttl_s`. Must be > 0 and at most `3600`. See [CPU hint retention](#cpu-hint-retention). |

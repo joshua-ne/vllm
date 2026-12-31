@@ -919,7 +919,14 @@ class QSARawKeyCache(_QSAIndexerCache):
     _BF16_PER_INT64 = 4
     _NUM_ROPE_AXES = 3
 
-    def __init__(self, *, cache_rope_positions: bool = False, **kwargs) -> None:
+    def __init__(
+        self,
+        *,
+        cache_rope_positions: bool = False,
+        aligned_restart: bool = False,
+        **kwargs,
+    ) -> None:
+        self.aligned_restart = aligned_restart
         key_head_size = int(kwargs.pop("head_size"))
         self.key_head_size = key_head_size
         self.cache_rope_positions = bool(cache_rope_positions)
@@ -967,7 +974,12 @@ class QSARawKeyCache(_QSAIndexerCache):
             head_size_v=0,
             dtype=self.dtype,
         )
-        return CircularBufferManager.layer_config(spec)
+        return CircularBufferManager.layer_config(
+            spec,
+            prefix_restart_alignment=self.compress_ratio
+            if self.aligned_restart
+            else None,
+        )
 
 
 class QSACompressedKeyCache(_QSAIndexerCache):

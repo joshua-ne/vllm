@@ -188,6 +188,10 @@ class QSAIndexer(nn.Module):
             head_size=self.index_head_dim,
             dtype=torch.bfloat16,
             cache_rope_positions=vllm_config.model_config.uses_mrope,
+            # Completed groups live in the compressed cache. Only a group
+            # crossing the chunk boundary can read older raw keys.
+            aligned_restart=self.compress_ratio == 4
+            and indexer_dtype == torch.bfloat16,
             prefix=f"{cache_prefix}raw_key_cache",
             cache_config=cache_config,
             compress_ratio=self.compress_ratio,
